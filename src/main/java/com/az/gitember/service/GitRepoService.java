@@ -3598,5 +3598,170 @@ public class GitRepoService {
         return out;
     }
 
+    public List<ScmStat> computeLineTrendStats(List<PlotCommit<PlotLane>> monthlyCommits,
+                                               ProgressMonitor progressMonitor) throws Exception {
+        List<ScmStat> result = new ArrayList<>(monthlyCommits.size());
+        int total = monthlyCommits.size();
+        progressMonitor.beginTask("Line trend stats", total);
+
+        try (RevWalk rw = new RevWalk(repository)) {
+            for (int i = 0; i < monthlyCommits.size(); i++) {
+                PlotCommit<PlotLane> pc = monthlyCommits.get(i);
+                Date date = GitemberUtil.intToDate(pc.getCommitTime());
+
+                ScmStat stat = new ScmStat();
+                stat.setDate(date);
+                stat.setAddedLines(new TreeMap<>());
+                stat.setDeletedLines(new TreeMap<>());
+                stat.setFileTypeStats(new TreeMap<>());
+                stat.setDirStats(new TreeMap<>());
+                stat.setFileChangeFrequency(new TreeMap<>());
+
+                RevCommit commit = rw.parseCommit(pc.getId());
+                accumulateCommitStats(commit, rw, stat);
+
+                result.add(stat);
+                progressMonitor.update(1);
+            }
+        }
+
+        progressMonitor.endTask();
+        return result;
+    }
+
+    public ScmStat computeHeatmapStats(int maxCommits, ProgressMonitor progressMonitor) throws Exception {
+        ScmStat stat = new ScmStat();
+        stat.setAddedLines(new TreeMap<>());
+        stat.setDeletedLines(new TreeMap<>());
+        stat.setFileTypeStats(new TreeMap<>());
+        stat.setDirStats(new TreeMap<>());
+        stat.setFileChangeFrequency(new TreeMap<>());
+
+        try (Git git = new Git(repository)) {
+            Iterable<RevCommit> commits = git.log().setMaxCount(maxCommits).call();
+            List<RevCommit> commitList = new ArrayList<>();
+            for (RevCommit rc : commits) {
+                commitList.add(rc);
+            }
+
+            progressMonitor.beginTask("Heatmap stats", commitList.size());
+            try (RevWalk rw = new RevWalk(repository)) {
+                for (RevCommit commit : commitList) {
+                    accumulateCommitStats(commit, rw, stat);
+                    progressMonitor.update(1);
+                }
+            }
+            progressMonitor.endTask();
+        }
+
+        return stat;
+    }
+
+    private void accumulateCommitStats(RevCommit commit, RevWalk rw, ScmStat stat) {
+        try {
+            if (commit.getParentCount() == 0) return;
+
+            RevCommit parent = rw.parseCommit(commit.getParent(0).getId());
+            String author = commit.getAuthorIdent().getName();
+
+            try (DiffFormatter df = new DiffFormatter(DisabledOutputStream.INSTANCE)) {
+                df.setRepository(repository);
+                df.setDiffComparator(RawTextComparator.DEFAULT);
+                df.setDetectRenames(true);
+
+                List<DiffEntry> diffs = df.scan(parent.getTree(), commit.getTree());
+
+                for (DiffEntry diff : diffs) {
+                    String filePath = diff.getNewPath().equals("/dev/null") ? diff.getOldPath() : diff.getNewPath();
+                    if (filePath.equals("/dev/null")) continue;
+
+                    String fileType = getFileType(filePath);
+                    String dirPath = getDirPath(filePath);
+
+                    int added = 0;
+                    int deleted = 0;
+
+                    try {
+                        df.format(diff);
+                        var editList = df.toFileHeader(diff).toEditList();
+                        for (var edit : editList) {
+                            switch (edit.getType()) {
+                                case INSERT:
+                                    added += edit.getLengthB();
+                                    break;
+                                case DELETE:
+                                    deleted += edit.getLengthA();
+                                    break;
+                                case REPLACE:
+                                    added += edit.getLengthB();
+                                    deleted += edit.getLengthA();
+                                    break;
+                                case EMPTY:
+                                default:
+                                    break;
+                            }
+                        }
+                    } catch (Exception e) {
+                        // ignore binary files or formatting errors
+                    }
+
+                    Map<String, Integer> addedLines = stat.getAddedLines();
+                    Map<String, Integer> deletedLines = stat.getDeletedLines();
+                    addedLines.merge(author, added, Integer::sum);
+                    deletedLines.merge(author, deleted, Integer::sum);
+
+                    Map<String, ScmStat.FileTypeStat> fileTypeStats = stat.getFileTypeStats();
+                    ScmStat.FileTypeStat ftStat = fileTypeStats.computeIfAbsent(
+                            fileType, k -> new ScmStat.FileTypeStat());
+                    ftStat.addAddedLines(added);
+                    ftStat.addDeletedLines(deleted);
+                    ftStat.addTotalLines(added - deleted);
+                    ftStat.incrementChanges();
+                    if (diff.getChangeType() == DiffEntry.ChangeType.ADD) {
+                        ftStat.addFiles(1);
+                    } else if (diff.getChangeType() == DiffEntry.ChangeType.DELETE) {
+                        ftStat.addFiles(-1);
+                    }
+
+                    Map<String, ScmStat.DirStat> dirStats = stat.getDirStats();
+                    ScmStat.DirStat dStat = dirStats.computeIfAbsent(
+                            dirPath, k -> new ScmStat.DirStat());
+                    dStat.addAddedLines(added);
+                    dStat.addDeletedLines(deleted);
+                    dStat.addTotalLines(added - deleted);
+                    dStat.incrementChanges();
+                    if (diff.getChangeType() == DiffEntry.ChangeType.ADD) {
+                        dStat.addFiles(1);
+                    } else if (diff.getChangeType() == DiffEntry.ChangeType.DELETE) {
+                        dStat.addFiles(-1);
+                    }
+
+                    Map<String, Integer> fileFreq = stat.getFileChangeFrequency();
+                    fileFreq.merge(filePath, 1, Integer::sum);
+                }
+            }
+        } catch (Exception e) {
+            log.log(Level.FINE, "Error accumulating stats for commit " + commit.getName(), e);
+        }
+    }
+
+    private String getFileType(String filePath) {
+        int dotIdx = filePath.lastIndexOf('.');
+        if (dotIdx < 0 || dotIdx == filePath.length() - 1) {
+            return "no-extension";
+        }
+        String ext = filePath.substring(dotIdx + 1).toLowerCase();
+        if (ext.isEmpty()) return "no-extension";
+        return ext;
+    }
+
+    private String getDirPath(String filePath) {
+        int slashIdx = filePath.lastIndexOf('/');
+        if (slashIdx <= 0) {
+            return "/";
+        }
+        return filePath.substring(0, slashIdx);
+    }
+
 }
 
